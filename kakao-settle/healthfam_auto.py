@@ -162,6 +162,12 @@ def load_ignored():
     return ignored
 
 
+def screen_locked():
+    """화면이 잠겨 있으면 True. 잠긴 동안에는 카카오톡 화면을 조작할 수 없어 전송이 항상 실패한다."""
+    result = subprocess.run(["ioreg", "-n", "Root", "-d1"], capture_output=True, text=True)
+    return 'CGSSessionScreenIsLocked"=Yes' in result.stdout.replace(" ", "")
+
+
 def open_room():
     """헬스팸 방을 열어 카카오톡이 밀린 메시지를 받아오게 한다.
 
@@ -241,6 +247,8 @@ def main():
         weeks = pending_weeks(datetime.date.today())
     if not weeks:
         return
+    if not args.dry_run and screen_locked():
+        return  # 잠금이 풀린 뒤 다음 실행(5분 간격)에서 처리
 
     if not args.dry_run:
         open_room()
