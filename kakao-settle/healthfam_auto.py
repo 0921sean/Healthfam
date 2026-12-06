@@ -14,6 +14,8 @@
 
 면제: 아프거나 해서 그 주 정산에서 빼 줄 사람은 exemptions.txt 에 한 줄씩 적습니다. (형식: "YYYY-MM-DD 이름 [이름 ...]  # 사유")
       날짜는 그 주에 속한 아무 날이나 됩니다. 면제된 사람은 "이름: 0/0"으로 표시되고 벌금이 없습니다.
+알림: 맥을 며칠 덮어 둬서 정산할 주의 메시지 일부가 이 맥에 없으면, 정산을 올리지 않고 나와의 채팅으로 빠진 구간을 알립니다.
+      헬스팸 방을 그 구간까지 위로 스크롤하면 다음 실행 때 자동으로 정산됩니다.
 제외: 집계에서 뺄 메시지(지난주 운동을 월요일에 늦게 올린 인증 등)는 ignored_messages.txt 에 logId를 한 줄씩 적습니다.
 """
 
@@ -41,6 +43,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(BASE_DIR, "last_settled_week.txt")  # 마지막으로 정산한 주의 월요일 (YYYY-MM-DD)
 LOG_FILE = os.path.join(BASE_DIR, "auto_settle.log")
 EXEMPT_FILE = os.path.join(BASE_DIR, "exemptions.txt")  # 주차별 면제자
+ALERT_FILE = os.path.join(BASE_DIR, "last_alert.txt")  # 마지막으로 보낸 누락 알림 (내용과 시각)
+ALERT_REPEAT = 6 * 3600  # 같은 누락 알림을 다시 보내는 간격(초)
 IGNORE_FILE = os.path.join(BASE_DIR, "ignored_messages.txt")  # 집계에서 뺄 메시지의 logId
 EXEMPT = -1  # healthfam.py 가 "0/0", 벌금 0원으로 처리하는 값
 
@@ -52,6 +56,7 @@ KMSG_ROOM = "chat_8d04051528a9"  # 헬스팸 방 (kmsg chat_id)
 KMSG_SELF = "chat_b34bc169f9ec"  # 나와의 채팅 (kmsg chat_id)
 
 TEXT_TYPES = (1, 26)  # 일반 메시지, 답장
+PLACEHOLDER_TYPE = 1999  # 빠진 구간 경계에 카카오톡이 넣어 두는 빈 행 (실제 메시지가 아님)
 COUNT_PATTERN = re.compile(r"\s*(\d+)\s*/\s*3")
 
 
@@ -109,19 +114,69 @@ def week_bounds(week):
     return start, end
 
 
-def check_db_complete(room_last, messages, week):
-    """해당 주 시작 2주 전부터 지금까지 방의 메시지가 빠짐없이 있는지 확인."""
-    start, _ = week_bounds(week)
-    recent = [m for m in messages if m[2] >= start - 14 * 86400]
-    if not recent:
-        return "해당 기간 메시지가 DB에 하나도 없음"
-    ids = {m[0] for m in recent}
-    breaks = [m for m in recent if m[1] not in ids]
-    if len(breaks) > 1:  # 가장 오래된 메시지 하나만 앞이 끊겨 있어야 정상
-        return f"메시지 연결이 {len(breaks) - 1}군데 끊겨 있음 (동기화 안 된 구간)"
-    if room_last is not None and room_last != recent[-1][0]:
-        return "방의 최신 메시지가 아직 DB에 없음"
-    return None
+def stamp(ts):
+    """알림에 쓰는 시각 표기. 예: 12/1(화) 21:54"""
+    d = datetime.datetime.fromtimestamp(ts)
+    return f"{d.month}/{d.day}({'월화수목금토일'[d.weekday()]}) {d:%H:%M}"
+
+
+def find_gaps(messages, weeks):
+    """정산할 기간(첫 주 월요일 00:00 ~ 마지막 주 다음 월요일 00:00)에 걸친, DB에 없는 구간들.
+
+    각 메시지는 바로 앞 메시지의 logId(prevId)를 갖고 있어서, 그 앞 메시지가 DB에 없으면 그 사이가 빠진 것이다.
+    맥을 며칠 덮어 두면 카카오톡이 최근 메시지만 받아오고 그 앞은 방에서 위로 스크롤해야 받아온다.
+    돌려주는 값: [(구간 직전 메시지 시각 또는 None, 구간 직후 메시지 시각), ...]
+    """
+    start, _ = week_bounds(weeks[0])
+    _, end = week_bounds(weeks[-1])
+    chain = [m for m in messages if m[3] != PLACEHOLDER_TYPE]
+    ids = {m[0] for m in chain}
+    gaps = []
+    for i, m in enumerate(chain):
+        if m[1] in ids:
+            continue
+        before = chain[i - 1][2] if i else None
+        if m[2] > start and (before is None or before < end):
+            gaps.append((before, m[2]))
+    return gaps
+
+
+def check_db_complete(room_last, messages, weeks):
+    """정산할 기간의 메시지가 빠짐없이 있는지 확인. 문제가 있으면 (설명, 빠진 구간 목록)을 돌려준다."""
+    chain = [m for m in messages if m[3] != PLACEHOLDER_TYPE]
+    if not chain:
+        return "메시지가 DB에 하나도 없음", []
+    gaps = find_gaps(messages, weeks)
+    if gaps:
+        text = ", ".join(f"{stamp(a) if a else '처음'} ~ {stamp(b)}" for a, b in gaps)
+        return f"이 맥에 없는 구간: {text}", gaps
+    if room_last is not None and room_last != chain[-1][0]:
+        return "방의 최신 메시지가 아직 DB에 없음", []
+    return None, []
+
+
+def alert_missing(weeks, gaps):
+    """빠진 구간 때문에 정산을 못 올릴 때 나와의 채팅으로 알린다. 같은 내용은 6시간에 한 번만."""
+    signature = f"{weeks[0].isoformat()}|{gaps}"
+    now = time.time()
+    if os.path.exists(ALERT_FILE):
+        with open(ALERT_FILE, encoding="utf-8") as f:
+            last_signature, _, last_time = f.read().strip().rpartition("\t")
+        if last_signature == signature and now - float(last_time or 0) < ALERT_REPEAT:
+            return False
+    first, last = weeks[0], weeks[-1] + datetime.timedelta(days=6)
+    lines = [
+        f"[헬스팸 정산 대기] {first:%m.%d}~{last:%m.%d} 정산을 못 올리고 있어.",
+        "이 맥 카카오톡에 아래 구간 메시지가 없어:",
+    ]
+    lines += [f"- {stamp(a) if a else '처음'} ~ {stamp(b)}" for a, b in gaps]
+    oldest = min((a for a, _ in gaps if a), default=None)
+    target = f"{stamp(oldest)} 메시지가 보일 때까지" if oldest else "맨 위까지"
+    lines.append(f"헬스팸 방을 열고 {target} 위로 스크롤하면 5분 안에 자동으로 올라가.")
+    send(KMSG_SELF, "\n".join(lines))
+    with open(ALERT_FILE, "w", encoding="utf-8") as f:
+        f.write(f"{signature}\t{now}\n")
+    return True
 
 
 def load_exemptions():
@@ -254,14 +309,22 @@ def main():
         open_room()
         time.sleep(10)
     room_last, messages = load_dump()
-    problem = check_db_complete(room_last, messages, weeks[0])
+    problem, gaps = check_db_complete(room_last, messages, weeks)
     if problem and not args.dry_run:
         time.sleep(20)  # 받아오는 중일 수 있으니 한 번 더 기다렸다 확인
         room_last, messages = load_dump()
-        problem = check_db_complete(room_last, messages, weeks[0])
+        problem, gaps = check_db_complete(room_last, messages, weeks)
     if problem:
-        log(f"중단: {problem}. 다음 실행 때 다시 시도합니다.")
+        if args.dry_run or args.to_self:
+            log(f"중단: {problem}")
+        elif gaps:
+            if alert_missing(weeks, gaps):
+                log(f"중단: {problem}. 나와의 채팅으로 알림을 보냈고, 채워지면 자동으로 정산합니다.")
+        else:
+            log(f"중단: {problem}. 다음 실행 때 다시 시도합니다.")
         sys.exit(1)
+    if os.path.exists(ALERT_FILE):
+        os.remove(ALERT_FILE)
 
     total = read_total()
     exemptions = load_exemptions()

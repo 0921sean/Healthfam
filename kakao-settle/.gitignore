@@ -9,3 +9,4 @@ auto_settle.log
 __pycache__/
 exemptions.txt
 ignored_messages.txt
+last_alert.txt
